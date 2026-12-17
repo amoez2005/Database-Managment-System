@@ -1,0 +1,977 @@
+USE CRA;
+GO
+
+
+--1
+SELECT personID, firstName, lastName, email,
+    CASE
+        WHEN email LIKE '_%@_%._%'
+        AND email NOT LIKE '% %'
+        AND email NOT LIKE '%@%@%'
+        AND email NOT LIKE '%..%'
+        THEN 'Correct'
+        ELSE 'Incorrect'
+    END AS EmailStatus
+FROM Person;
+
+
+--2
+SELECT
+    SUBSTRING(email, CHARINDEX('@', email) + 1, 50)
+        AS EmailProvider,
+    COUNT(*) AS TotalUsers
+FROM Person
+WHERE email IS NOT NULL
+    AND CHARINDEX('@', email) > 0
+GROUP BY
+    SUBSTRING(email, CHARINDEX('@', email) + 1, 50)
+ORDER BY TotalUsers DESC;
+
+
+--3
+GO
+
+CREATE OR ALTER VIEW v_TotalCallDuration AS
+SELECT
+    s.subscriberID,
+    s.phoneNumber,
+    ISNULL(SUM(DATEDIFF(SECOND,
+        c.connectionStart,
+        c.connectionEnd)), 0) AS TotalSeconds
+FROM Subscriber s
+LEFT JOIN P2PConnection c
+    ON s.subscriberID = c.subscriberID
+    AND c.serviceID IN (1, 4, 6)
+GROUP BY s.subscriberID, s.phoneNumber;
+GO
+SELECT * FROM v_TotalCallDuration;
+
+
+--4
+GO
+CREATE OR ALTER VIEW v_LongestCall AS
+WITH Calls AS
+(
+    SELECT
+        p.personID,
+        p.firstName,
+        p.lastName,
+        c.recipientNumber,
+        DATEDIFF(SECOND,
+            c.connectionStart,
+            c.connectionEnd) AS DurationSeconds,
+        ROW_NUMBER() OVER (
+            PARTITION BY p.personID
+            ORDER BY DATEDIFF(SECOND,
+                c.connectionStart,
+                c.connectionEnd) DESC
+        ) AS rn
+    FROM Person p
+    JOIN Subscriber s
+        ON p.personID = s.personID
+    JOIN P2PConnection c
+        ON s.subscriberID = c.subscriberID
+    WHERE c.serviceID IN (1, 4, 6)
+        AND c.connectionEnd IS NOT NULL
+)
+SELECT
+    personID,
+    firstName,
+    lastName,
+    recipientNumber,
+    DurationSeconds
+FROM Calls
+WHERE rn = 1;
+GO
+SELECT * FROM v_LongestCall;
+
+--5
+
+
+GO
+
+CREATE VIEW dbo.v_MaxInternetUsage AS
+WITH UsageData AS
+(
+    SELECT
+        o.operatorID,
+        o.operatorName,
+        s.subscriberID,
+        p.firstName,
+        p.lastName,
+        SUM(i.amountMB) AS TotalMB,
+        ROW_NUMBER() OVER (
+            PARTITION BY o.operatorID
+            ORDER BY SUM(i.amountMB) DESC,
+                     s.subscriberID
+        ) AS rn
+    FROM dbo.InternetConnection i
+    JOIN dbo.Subscriber s
+        ON i.subscriberID = s.subscriberID
+    JOIN dbo.Person p
+        ON s.personID = p.personID
+    JOIN dbo.[Plan] pl
+        ON s.planID = pl.planID
+    JOIN dbo.MobileNetworkOperator o
+        ON pl.operatorID = o.operatorID
+    GROUP BY
+        o.operatorID,
+        o.operatorName,
+        s.subscriberID,
+        p.firstName,
+        p.lastName
+)
+SELECT
+    operatorID,
+    operatorName,
+    subscriberID,
+    firstName,
+    lastName,
+    TotalMB
+FROM UsageData
+WHERE rn = 1;
+
+GO
+
+
+SELECT * FROM dbo.v_MaxInternetUsage;
+
+--6
+GO
+
+CREATE OR ALTER FUNCTION dbo.fn_LocalCallAmount
+(
+    @SubscriberID INT,
+    @Year INT,
+    @Month INT
+)
+RETURNS DECIMAL(12,2)
+AS
+BEGIN
+    DECLARE @Total DECIMAL(12,2);
+
+    SELECT @Total = SUM(
+        DATEDIFF(SECOND,
+            c.connectionStart,
+            c.connectionEnd) / 60.0 * pb.price
+    )
+    FROM P2PConnection c
+    JOIN Subscriber s
+        ON c.subscriberID = s.subscriberID
+    JOIN PlanBundle pb
+        ON s.planID = pb.planID
+        AND c.serviceID = pb.serviceID
+    WHERE c.subscriberID = @SubscriberID
+        AND c.serviceID = 1
+        AND YEAR(c.connectionStart) = @Year
+        AND MONTH(c.connectionStart) = @Month;
+
+    RETURN ISNULL(@Total, 0);
+END;
+
+GO
+
+
+SELECT dbo.fn_LocalCallAmount(2, 2025, 6)
+AS TotalAmount;
+
+
+
+
+
+--7
+GO
+CREATE OR ALTER FUNCTION fn_CommunicationPairs
+(
+    @Year INT,
+    @Month INT
+)
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT DISTINCT
+        a.subscriberID AS Subscriber1,
+        b.subscriberID AS Subscriber2
+    FROM P2PConnection a
+    JOIN Subscriber s1
+        ON a.subscriberID = s1.subscriberID
+    JOIN Subscriber s2
+        ON a.recipientNumber = s2.phoneNumber
+    JOIN P2PConnection b
+        ON b.subscriberID = s2.subscriberID
+        AND b.recipientNumber = s1.phoneNumber
+    WHERE a.serviceID IN (1, 2, 4, 5, 6)
+        AND b.serviceID IN (1, 2, 4, 5, 6)
+        AND YEAR(a.connectionStart) = @Year
+        AND MONTH(a.connectionStart) = @Month
+        AND YEAR(b.connectionStart) = @Year
+        AND MONTH(b.connectionStart) = @Month
+        AND a.subscriberID < b.subscriberID
+);
+GO
+SELECT *
+FROM dbo.fn_CommunicationPairs(2026, 6);
+
+--8
+GO
+
+ALTER PROCEDURE dbo.sp_RenewContract
+    @SubscriberID INT
+AS
+BEGIN
+    SET NOCOUNT ON
+
+    DECLARE @StartDate DATE
+    DECLARE @EndDate DATE
+    DECLARE @Duration INT
+
+    SELECT
+        @StartDate = contractStartDate,
+        @EndDate = contractEndDate
+    FROM dbo.Subscriber
+    WHERE subscriberID = @SubscriberID
+
+    IF @EndDate IS NULL OR @StartDate IS NULL
+       OR @EndDate <= @StartDate
+    BEGIN
+        PRINT 'No valid fixed-term contract found'
+        RETURN
+    END
+
+    SET @Duration = DATEDIFF(DAY, @StartDate, @EndDate)
+
+    -- Renew contract
+    UPDATE dbo.Subscriber
+    SET contractStartDate = @EndDate,
+        contractEndDate = DATEADD(DAY, @Duration, @EndDate)
+    WHERE subscriberID = @SubscriberID
+
+    -- Renew additional services
+    UPDATE dbo.OrderedAdditionalService
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate
+
+    -- Renew internet packages
+    UPDATE dbo.OrderedInternetDataPlan
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate
+
+    -- Renew discount packages
+    UPDATE dbo.OrderedDiscount
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate
+
+    PRINT 'Contract renewed successfully'
+END
+
+GO
+
+BEGIN TRANSACTION;
+
+-- Before renewal
+SELECT * FROM dbo.Subscriber
+WHERE subscriberID = 2;
+
+-- Execute procedure
+EXEC dbo.sp_RenewContract 2;
+
+-- After renewal
+SELECT * FROM dbo.Subscriber
+WHERE subscriberID = 2;
+
+-- Undo test changes
+ROLLBACK TRANSACTION;
+
+SELECT subscriberID,
+       contractStartDate,
+       contractEndDate,
+       DATEDIFF(DAY, contractStartDate, contractEndDate)
+           AS ContractDuration
+FROM dbo.Subscriber
+WHERE subscriberID = 2;
+
+EXEC sp_helptext 'dbo.sp_RenewContract';
+
+--9
+GO
+
+CREATE OR ALTER FUNCTION dbo.fn_MonthlyBill
+(
+    @SubscriberID INT,
+    @Year INT,
+    @Month INT
+)
+RETURNS @Bill TABLE
+(
+    SubscriberID INT,
+    PlanCharge DECIMAL(12,2),
+    CallCharge DECIMAL(12,2),
+    SMSCharge DECIMAL(12,2),
+    MMSCharge DECIMAL(12,2),
+    InternetCharge DECIMAL(12,2),
+    AdditionalServiceCharge DECIMAL(12,2),
+    PackageCharge DECIMAL(12,2),
+    DiscountAmount DECIMAL(12,2),
+    TotalAmount DECIMAL(12,2),
+    MissingPrices INT
+)
+AS
+BEGIN
+    DECLARE @Start DATE = DATEFROMPARTS(@Year, @Month, 1);
+    DECLARE @End DATE = DATEADD(MONTH, 1, @Start);
+    DECLARE @Days FLOAT = DAY(EOMONTH(@Start));
+
+    DECLARE @PlanID INT;
+    DECLARE @OperatorID INT;
+    DECLARE @DataPlanID INT;
+    DECLARE @PersonalDiscount FLOAT;
+
+    DECLARE @Plan FLOAT = 0;
+    DECLARE @Calls FLOAT = 0;
+    DECLARE @SMS FLOAT = 0;
+    DECLARE @MMS FLOAT = 0;
+    DECLARE @Internet FLOAT = 0;
+    DECLARE @Additional FLOAT = 0;
+    DECLARE @Packages FLOAT = 0;
+    DECLARE @Discount FLOAT = 0;
+    DECLARE @Total FLOAT = 0;
+
+    DECLARE @UsedMB FLOAT = 0;
+    DECLARE @FreeMB FLOAT = 0;
+    DECLARE @MBPrice FLOAT;
+    DECLARE @Missing INT = 0;
+
+    -- 1. Subscriber and monthly plan
+
+    SELECT
+        @PlanID = s.planID,
+        @OperatorID = p.operatorID,
+        @DataPlanID = p.internetDataPlanID,
+        @Plan = p.price,
+        @PersonalDiscount = s.discount
+    FROM Subscriber s
+    JOIN Plan p ON s.planID = p.planID
+    WHERE s.subscriberID = @SubscriberID
+        AND s.contractStartDate < @End
+        AND (s.contractEndDate IS NULL
+             OR s.contractEndDate >= @Start);
+
+    IF @PlanID IS NULL
+        RETURN;
+
+
+    -- 2. Call, SMS and MMS usage
+
+    DECLARE @Usage TABLE
+    (
+        serviceID INT,
+        bundleID INT,
+        units FLOAT,
+        price FLOAT
+    );
+
+    INSERT INTO @Usage
+    SELECT
+        c.serviceID,
+        pb.bundleID,
+        SUM(
+            CASE
+                WHEN c.serviceID IN (1, 4, 6)
+                THEN DATEDIFF(SECOND,
+                    c.connectionStart,
+                    c.connectionEnd) / 60.0
+                ELSE 1.0
+            END
+        ),
+        COALESCE(pb.price, z.price)
+    FROM P2PConnection c
+    LEFT JOIN PlanBundle pb
+        ON pb.planID = @PlanID
+        AND pb.serviceID = c.serviceID
+    OUTER APPLY
+    (
+        SELECT TOP 1 sp.price
+        FROM Country ct
+        JOIN ServicePriceInZone sp
+            ON ct.zoneID = sp.zoneID
+        WHERE ct.countryCode = c.recipientCountry
+            AND sp.operatorID = @OperatorID
+            AND sp.serviceID = c.serviceID
+        ORDER BY ct.zoneID
+    ) z
+    WHERE c.subscriberID = @SubscriberID
+        AND c.connectionStart >= @Start
+        AND c.connectionStart < @End
+    GROUP BY c.serviceID, pb.bundleID,
+             COALESCE(pb.price, z.price);
+
+
+    -- 3. Calculate communication charges
+
+    SELECT
+        @Calls = ISNULL(SUM(
+            CASE WHEN serviceID IN (1, 4, 6)
+            THEN units * price ELSE 0 END), 0),
+
+        @SMS = ISNULL(SUM(
+            CASE WHEN serviceID IN (2, 5)
+            THEN units * price ELSE 0 END), 0),
+
+        @MMS = ISNULL(SUM(
+            CASE WHEN serviceID = 3
+            THEN units * price ELSE 0 END), 0),
+
+        @Missing = COUNT(
+            CASE WHEN price IS NULL THEN 1 END)
+    FROM @Usage;
+
+
+    -- 4. Purchased discount packages
+
+    DECLARE @Benefits TABLE
+    (
+        bundleID INT,
+        quantity FLOAT,
+        charge FLOAT
+    );
+
+    INSERT INTO @Benefits
+    SELECT
+        dp.bundleID,
+        dp.quantity * f.Fraction,
+        dp.price * f.Fraction
+    FROM OrderedDiscount od
+    JOIN DiscountPackage dp
+        ON od.packageID = dp.packageID
+    CROSS APPLY
+    (
+        SELECT DATEDIFF(DAY,
+            CASE WHEN od.orderDate > @Start
+                 THEN od.orderDate ELSE @Start END,
+            CASE WHEN od.cancellationDate < @End
+                 THEN od.cancellationDate ELSE @End END
+        ) / @Days AS Fraction
+    ) f
+    WHERE od.subscriberID = @SubscriberID
+        AND f.Fraction > 0;
+
+    SELECT @Packages = ISNULL(SUM(charge), 0)
+    FROM @Benefits;
+
+
+    -- 5. Calculate discounts
+
+    SELECT @Discount = ISNULL(SUM(
+        a.FreeUnits *
+            CASE WHEN u.price > d.DiscountPrice
+                 THEN u.price - d.DiscountPrice
+                 ELSE 0 END
+        +
+        a.PackageUnits * u.price
+    ), 0)
+    FROM @Usage u
+    OUTER APPLY
+    (
+        SELECT
+            ISNULL(SUM(quantity), 0) AS FreeQuantity,
+            ISNULL(
+                SUM(quantity * price) /
+                NULLIF(SUM(quantity), 0), 0
+            ) AS DiscountPrice
+        FROM Discount
+        WHERE bundleID = u.bundleID
+    ) d
+    OUTER APPLY
+    (
+        SELECT ISNULL(SUM(quantity), 0) AS Quantity
+        FROM @Benefits
+        WHERE bundleID = u.bundleID
+    ) b
+    CROSS APPLY
+    (
+        SELECT
+            CASE WHEN u.units < d.FreeQuantity
+                 THEN u.units
+                 ELSE d.FreeQuantity END AS FreeUnits
+    ) x
+    CROSS APPLY
+    (
+        SELECT
+            x.FreeUnits,
+            CASE
+                WHEN u.units - x.FreeUnits < b.Quantity
+                THEN u.units - x.FreeUnits
+                ELSE b.Quantity
+            END AS PackageUnits
+    ) a;
+
+
+    -- 6. Included internet allowance
+
+    SELECT
+        @FreeMB = ISNULL(dataAllowanceMB, 0),
+        @MBPrice = additionalPrice
+    FROM InternetDataPlan
+    WHERE internetDataPlanID = @DataPlanID;
+
+
+    -- 7. Additional internet packages
+
+    SELECT
+        @Internet = ISNULL(SUM(dp.price * f.Fraction), 0),
+        @FreeMB = @FreeMB +
+            ISNULL(SUM(dp.dataAllowanceMB * f.Fraction), 0)
+    FROM OrderedInternetDataPlan od
+    JOIN InternetDataPlan dp
+        ON od.internetDataPlanID = dp.internetDataPlanID
+    CROSS APPLY
+    (
+        SELECT DATEDIFF(DAY,
+            CASE WHEN od.orderDate > @Start
+                 THEN od.orderDate ELSE @Start END,
+            CASE WHEN od.cancellationDate < @End
+                 THEN od.cancellationDate ELSE @End END
+        ) / @Days AS Fraction
+    ) f
+    WHERE od.subscriberID = @SubscriberID
+        AND f.Fraction > 0;
+
+
+    -- 8. Actual internet usage
+
+ GO
+
+ALTER PROCEDURE dbo.sp_RenewContract
+    @SubscriberID INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @StartDate DATE;
+    DECLARE @EndDate DATE;
+    DECLARE @Duration INT;
+
+    SELECT
+        @StartDate = contractStartDate,
+        @EndDate = contractEndDate
+    FROM dbo.Subscriber
+    WHERE subscriberID = @SubscriberID;
+
+    IF @EndDate IS NULL OR @StartDate IS NULL
+       OR @EndDate <= @StartDate
+    BEGIN
+        PRINT 'No valid fixed-term contract found';
+        RETURN;
+    END;
+
+    SET @Duration = DATEDIFF(DAY, @StartDate, @EndDate);
+
+    -- Renew contract
+    UPDATE dbo.Subscriber
+    SET contractStartDate = @EndDate,
+        contractEndDate = DATEADD(DAY, @Duration, @EndDate)
+    WHERE subscriberID = @SubscriberID;
+
+    -- Renew additional services
+    UPDATE dbo.OrderedAdditionalService
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate;
+
+    -- Renew internet packages
+    UPDATE dbo.OrderedInternetDataPlan
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate;
+
+    -- Renew discount packages
+    UPDATE dbo.OrderedDiscount
+    SET cancellationDate = DATEADD(DAY, @Duration, cancellationDate)
+    WHERE subscriberID = @SubscriberID
+        AND orderDate <= @EndDate
+        AND cancellationDate >= @EndDate;
+
+    PRINT 'Contract renewed successfully';
+END;
+
+GO  
+
+-- Check renewed contracts
+SELECT *
+FROM dbo.Subscriber
+WHERE subscriberID IN (2, 6);
+
+-- Check additional services
+SELECT *
+FROM dbo.OrderedAdditionalService
+WHERE subscriberID = 6;
+
+-- Check internet packages
+SELECT *
+FROM dbo.OrderedInternetDataPlan
+WHERE subscriberID = 2;
+
+-- Check discount packages
+SELECT *
+FROM dbo.OrderedDiscount
+WHERE subscriberID = 2;
+
+
+
+    -- 9. Additional services
+
+  USE CRA;
+GO
+
+CREATE FUNCTION dbo.fn_MonthlyBill
+(
+    @SubscriberID INT,
+    @Year INT,
+    @Month INT
+)
+RETURNS @Bill TABLE
+(
+    SubscriberID INT,
+    PlanCharge DECIMAL(12,2),
+    CallCharge DECIMAL(12,2),
+    SMSCharge DECIMAL(12,2),
+    MMSCharge DECIMAL(12,2),
+    InternetCharge DECIMAL(12,2),
+    AdditionalServiceCharge DECIMAL(12,2),
+    PackageCharge DECIMAL(12,2),
+    DiscountAmount DECIMAL(12,2),
+    TotalAmount DECIMAL(12,2),
+    MissingPrices INT
+)
+AS
+BEGIN
+    DECLARE @Start DATE = DATEFROMPARTS(@Year, @Month, 1);
+    DECLARE @End DATE = DATEADD(MONTH, 1, @Start);
+    DECLARE @Days FLOAT = DAY(EOMONTH(@Start));
+
+    DECLARE @PlanID INT;
+    DECLARE @OperatorID INT;
+    DECLARE @DataPlanID INT;
+    DECLARE @PersonalDiscount FLOAT;
+
+    DECLARE @Plan FLOAT = 0;
+    DECLARE @Calls FLOAT = 0;
+    DECLARE @SMS FLOAT = 0;
+    DECLARE @MMS FLOAT = 0;
+    DECLARE @Internet FLOAT = 0;
+    DECLARE @Additional FLOAT = 0;
+    DECLARE @Packages FLOAT = 0;
+    DECLARE @Discount FLOAT = 0;
+    DECLARE @Total FLOAT = 0;
+
+    DECLARE @UsedMB FLOAT = 0;
+    DECLARE @FreeMB FLOAT = 0;
+    DECLARE @MBPrice FLOAT;
+    DECLARE @Missing INT = 0;
+
+    -- 1. Monthly plan price
+
+    SELECT
+        @PlanID = s.planID,
+        @OperatorID = p.operatorID,
+        @DataPlanID = p.internetDataPlanID,
+        @Plan = p.price,
+        @PersonalDiscount = s.discount
+    FROM dbo.Subscriber s
+    JOIN dbo.[Plan] p ON s.planID = p.planID
+    WHERE s.subscriberID = @SubscriberID
+        AND s.contractStartDate < @End
+        AND (s.contractEndDate IS NULL
+             OR s.contractEndDate >= @Start);
+
+    IF @PlanID IS NULL
+        RETURN;
+
+
+    -- 2. Communication usage
+
+    DECLARE @Usage TABLE
+    (
+        serviceID INT,
+        bundleID INT,
+        units FLOAT,
+        price FLOAT
+    );
+
+    INSERT INTO @Usage
+    SELECT
+        c.serviceID,
+        pb.bundleID,
+        SUM(
+            CASE
+                WHEN c.serviceID IN (1, 4, 6)
+                THEN DATEDIFF(SECOND,
+                    c.connectionStart,
+                    c.connectionEnd) / 60.0
+                ELSE 1.0
+            END
+        ),
+        COALESCE(pb.price, z.price)
+    FROM dbo.P2PConnection c
+    LEFT JOIN dbo.PlanBundle pb
+        ON pb.planID = @PlanID
+        AND pb.serviceID = c.serviceID
+    OUTER APPLY
+    (
+        SELECT TOP 1 sp.price
+        FROM dbo.Country ct
+        JOIN dbo.ServicePriceInZone sp
+            ON ct.zoneID = sp.zoneID
+        WHERE ct.countryCode = c.recipientCountry
+            AND sp.operatorID = @OperatorID
+            AND sp.serviceID = c.serviceID
+        ORDER BY ct.zoneID
+    ) z
+    WHERE c.subscriberID = @SubscriberID
+        AND c.connectionStart >= @Start
+        AND c.connectionStart < @End
+    GROUP BY c.serviceID, pb.bundleID,
+             COALESCE(pb.price, z.price);
+
+
+    -- 3. Calls, SMS and MMS charges
+
+    SELECT
+        @Calls = ISNULL(SUM(
+            CASE WHEN serviceID IN (1, 4, 6)
+            THEN units * price ELSE 0 END), 0),
+
+        @SMS = ISNULL(SUM(
+            CASE WHEN serviceID IN (2, 5)
+            THEN units * price ELSE 0 END), 0),
+
+        @MMS = ISNULL(SUM(
+            CASE WHEN serviceID = 3
+            THEN units * price ELSE 0 END), 0),
+
+        @Missing = COUNT(
+            CASE WHEN price IS NULL THEN 1 END)
+    FROM @Usage;
+
+
+    -- 4. Purchased discount packages
+
+    DECLARE @Benefits TABLE
+    (
+        bundleID INT,
+        quantity FLOAT,
+        charge FLOAT
+    );
+
+    INSERT INTO @Benefits
+    SELECT
+        dp.bundleID,
+        dp.quantity * f.Fraction,
+        dp.price * f.Fraction
+    FROM dbo.OrderedDiscount od
+    JOIN dbo.DiscountPackage dp
+        ON od.packageID = dp.packageID
+    CROSS APPLY
+    (
+        SELECT DATEDIFF(DAY,
+            CASE WHEN od.orderDate > @Start
+                 THEN od.orderDate ELSE @Start END,
+            CASE WHEN od.cancellationDate < @End
+                 THEN od.cancellationDate ELSE @End END
+        ) / @Days AS Fraction
+    ) f
+    WHERE od.subscriberID = @SubscriberID
+        AND f.Fraction > 0;
+
+    SELECT @Packages = ISNULL(SUM(charge), 0)
+    FROM @Benefits;
+
+
+    -- 5. Calculate discount benefits
+
+    SELECT @Discount = ISNULL(SUM(
+        a.FreeUnits *
+            CASE WHEN u.price > d.DiscountPrice
+                 THEN u.price - d.DiscountPrice
+                 ELSE 0 END
+        +
+        a.PackageUnits * u.price
+    ), 0)
+    FROM @Usage u
+    OUTER APPLY
+    (
+        SELECT
+            ISNULL(SUM(quantity), 0) AS FreeQuantity,
+            ISNULL(
+                SUM(quantity * price) /
+                NULLIF(SUM(quantity), 0), 0
+            ) AS DiscountPrice
+        FROM dbo.[Discount]
+        WHERE bundleID = u.bundleID
+    ) d
+    OUTER APPLY
+    (
+        SELECT ISNULL(SUM(quantity), 0) AS Quantity
+        FROM @Benefits
+        WHERE bundleID = u.bundleID
+    ) b
+    CROSS APPLY
+    (
+        SELECT
+            CASE WHEN u.units < d.FreeQuantity
+                 THEN u.units
+                 ELSE d.FreeQuantity END AS FreeUnits
+    ) x
+    CROSS APPLY
+    (
+        SELECT
+            x.FreeUnits,
+            CASE
+                WHEN u.units - x.FreeUnits < b.Quantity
+                THEN u.units - x.FreeUnits
+                ELSE b.Quantity
+            END AS PackageUnits
+    ) a;
+
+
+    -- 6. Included internet data
+
+    SELECT
+        @FreeMB = ISNULL(dataAllowanceMB, 0),
+        @MBPrice = additionalPrice
+    FROM dbo.InternetDataPlan
+    WHERE internetDataPlanID = @DataPlanID;
+
+
+    -- 7. Additional internet packages
+
+    SELECT
+        @Internet = ISNULL(SUM(dp.price * f.Fraction), 0),
+        @FreeMB = @FreeMB +
+            ISNULL(SUM(dp.dataAllowanceMB * f.Fraction), 0)
+    FROM dbo.OrderedInternetDataPlan od
+    JOIN dbo.InternetDataPlan dp
+        ON od.internetDataPlanID = dp.internetDataPlanID
+    CROSS APPLY
+    (
+        SELECT DATEDIFF(DAY,
+            CASE WHEN od.orderDate > @Start
+                 THEN od.orderDate ELSE @Start END,
+            CASE WHEN od.cancellationDate < @End
+                 THEN od.cancellationDate ELSE @End END
+        ) / @Days AS Fraction
+    ) f
+    WHERE od.subscriberID = @SubscriberID
+        AND f.Fraction > 0;
+
+
+    -- 8. Actual internet usage
+
+    SELECT @UsedMB = ISNULL(SUM(amountMB), 0)
+    FROM dbo.InternetConnection
+    WHERE subscriberID = @SubscriberID
+        AND connectionStart >= @Start
+        AND connectionStart < @End;
+
+    IF @UsedMB > @FreeMB
+    BEGIN
+        IF @MBPrice IS NULL
+            SET @Missing = @Missing + 1;
+        ELSE
+            SET @Internet = @Internet +
+                (@UsedMB - @FreeMB) * @MBPrice;
+    END;
+
+
+    -- 9. Additional services
+
+    SELECT @Additional =
+        ISNULL(SUM(os.price * f.Fraction), 0)
+    FROM dbo.OrderedAdditionalService oa
+    JOIN dbo.OperatorAdditionalService os
+        ON oa.operatorAdditionalServiceID =
+           os.operatorAdditionalServiceID
+    CROSS APPLY
+    (
+        SELECT DATEDIFF(DAY,
+            CASE WHEN oa.orderDate > @Start
+                 THEN oa.orderDate ELSE @Start END,
+            CASE WHEN oa.cancellationDate < @End
+                 THEN oa.cancellationDate ELSE @End END
+        ) / @Days AS Fraction
+    ) f
+    WHERE oa.subscriberID = @SubscriberID
+        AND f.Fraction > 0;
+
+
+    -- 10. Final monthly bill
+
+    SET @Total = @Plan + @Calls + @SMS + @MMS
+        + @Internet + @Additional + @Packages;
+
+    SET @Total = @Total - @Discount;
+
+    IF @PersonalDiscount BETWEEN 0 AND 1
+    BEGIN
+        SET @Discount = @Discount +
+            @Total * @PersonalDiscount;
+
+        SET @Total = @Total *
+            (1 - @PersonalDiscount);
+    END
+    ELSE
+        SET @Missing = @Missing + 1;
+
+    IF @Total < 0
+        SET @Total = 0;
+
+
+    -- 11. Return bill breakdown
+
+    INSERT INTO @Bill
+    VALUES
+    (
+        @SubscriberID,
+        @Plan,
+        @Calls,
+        @SMS,
+        @MMS,
+        @Internet,
+        @Additional,
+        @Packages,
+        @Discount,
+        CASE WHEN @Missing = 0
+             THEN @Total ELSE NULL END,
+        @Missing
+    );
+
+    RETURN;
+END;
+GO
+
+SELECT * FROM dbo.fn_MonthlyBill(2, 2025, 6);
+SELECT * FROM dbo.fn_MonthlyBill(1, 2025, 2);
+
+SELECT * FROM dbo.fn_MonthlyBill(2, 2025, 7);
+
+SELECT * FROM dbo.fn_MonthlyBill(5, 2026, 6);
+
+
+
+--Subscribers
+SELECT TOP 10
+    subscriberID,
+    contractStartDate,
+    contractEndDate
+FROM dbo.Subscriber
+WHERE contractEndDate IS NOT NULL
+    AND contractEndDate > contractStartDate;
